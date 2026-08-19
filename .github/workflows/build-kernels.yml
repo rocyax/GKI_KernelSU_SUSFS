@@ -1,4 +1,4 @@
-name: Build Kernels
+name: Build Kernels (no-KPM)
 
 permissions:
   contents: write
@@ -35,16 +35,6 @@ on:
         required: true
         type: boolean
         default: false
-      use_kpm:
-        description: '启用 KPM (实验性 post-link 二进制注入; android14/6.1 已禁用)'
-        required: true
-        type: boolean
-        default: false
-      kpm_experimental_override:
-        description: '强制在已封锁目标上启用 KPM (危险: 可能导致无法启动)'
-        required: false
-        type: boolean
-        default: false
       BBG:
         description: '启用 Baseband-guard'
         required: true
@@ -79,6 +69,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
+      - name: Verify no-KPM branch
+        run: test "$GITHUB_REF_NAME" = "no-kpm"
+
       - name: Get cache key
         id: get_cache_key
         run: echo "cache_key=${{ github.ref_name }}-ccache" >> $GITHUB_OUTPUT
@@ -111,6 +104,9 @@ jobs:
 
       - name: Checkout code
         uses: actions/checkout@v6
+
+      - name: Verify no-KPM branch
+        run: test "$GITHUB_REF_NAME" = "no-kpm"
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -161,8 +157,6 @@ jobs:
           ARGS="$ARGS --no-release"
 
           [ "${{ github.event.inputs.use_zram }}" = "true" ] && ARGS="$ARGS --zram"
-          [ "${{ github.event.inputs.use_kpm }}" = "true" ] && ARGS="$ARGS --kpm"
-          [ "${{ github.event.inputs.kpm_experimental_override }}" = "true" ] && ARGS="$ARGS --kpm-experimental"
           [ "${{ github.event.inputs.BBG }}" = "true" ] && ARGS="$ARGS --bbg"
           [ -z "${{ github.event.inputs.kernelsu_commit }}" ] || ARGS="$ARGS --ksu-commit=${{ github.event.inputs.kernelsu_commit }}"
           [ -z "${{ github.event.inputs.susfs_commit }}" ] || ARGS="$ARGS --susfs-commit=${{ github.event.inputs.susfs_commit }}"
@@ -182,23 +176,23 @@ jobs:
         id: prepare-artifacts
         run: |
           mkdir -p artifacts
-          find /tmp/gki-build -name "*.zip" -type f -exec cp {} artifacts/ \;
-          find /tmp/gki-build -name "*.img" -type f -exec cp {} artifacts/ \;
+          find /tmp/gki-build -path "*/final-artifacts/*" -type f -exec cp {} artifacts/ \;
           if [ -z "$(ls -A artifacts/)" ]; then
             echo "没有找到构建产物"
             echo "artifacts_exist=false" >> $GITHUB_OUTPUT
           else
             echo "artifacts_exist=true" >> $GITHUB_OUTPUT
             ls -la artifacts/
-            # 生成 SHA256SUMS
-            cd artifacts && sha256sum * > SHA256SUMS.txt && cd ..
+            CHECKSUM_FILE=$(find artifacts -maxdepth 1 -name "*-SHA256SUMS.txt" -type f -print -quit)
+            test -n "$CHECKSUM_FILE" || { echo "缺少构建器生成的 SHA256SUMS"; exit 1; }
+            cat "$CHECKSUM_FILE"
           fi
 
       - name: Upload artifacts
         if: steps.prepare-artifacts.outputs.artifacts_exist == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: kernel-${{ matrix.config.android }}-${{ matrix.config.kernel }}-${{ matrix.config.sub_level }}
+          name: kernel-${{ matrix.config.android }}-${{ matrix.config.kernel }}-${{ matrix.config.sub_level }}-nokpm
           path: artifacts/*
 
       - name: Record build result
@@ -206,8 +200,9 @@ jobs:
         run: |
           mkdir -p build-results
           # 复制 SHA256SUMS
-          if [ -f "artifacts/SHA256SUMS.txt" ]; then
-            cp artifacts/SHA256SUMS.txt build-results/${{ matrix.config.android }}-${{ matrix.config.kernel }}-${{ matrix.config.sub_level }}.txt
+          CHECKSUM_FILE=$(find artifacts -maxdepth 1 -name "*-SHA256SUMS.txt" -type f -print -quit)
+          if [ -n "$CHECKSUM_FILE" ]; then
+            cp "$CHECKSUM_FILE" build-results/${{ matrix.config.android }}-${{ matrix.config.kernel }}-${{ matrix.config.sub_level }}.txt
           fi
           # 记录构建状态
           echo "${{ matrix.config.android }}-${{ matrix.config.kernel }}-${{ matrix.config.sub_level }}:outcome=${{ job.status }}" >> build-results/status.txt
@@ -231,6 +226,9 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+
+      - name: Verify no-KPM branch
+        run: test "$GITHUB_REF_NAME" = "no-kpm"
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -290,8 +288,8 @@ jobs:
         uses: softprops/action-gh-release@v3
         id: create_release
         with:
-          tag_name: ${{ needs.prepare.outputs.kernel_version }}
-          name: GKI Kernel ${{ needs.prepare.outputs.kernel_version }}
+          tag_name: ${{ needs.prepare.outputs.kernel_version }}-nokpm
+          name: GKI Kernel ${{ needs.prepare.outputs.kernel_version }} (no-KPM)
           draft: false
           generate_release_notes: false
           files: |
@@ -302,7 +300,7 @@ jobs:
         if: steps.prepare-summary.outputs.success != '0'
         id: get-release-url
         run: |
-          RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/${{ needs.prepare.outputs.kernel_version }}"
+          RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/${{ needs.prepare.outputs.kernel_version }}-nokpm"
           echo "release_url=$RELEASE_URL" >> $GITHUB_OUTPUT
           echo "Release URL: $RELEASE_URL"
 

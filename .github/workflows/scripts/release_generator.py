@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 import sys as _sys
 _sys.path.insert(0, str(Path(__file__).parent))
-from config import KERNEL_VERSION
+from config import BUILD_FLAVOR, KERNEL_VERSION
 
 
 class ReleaseGenerator:
@@ -43,14 +43,14 @@ class ReleaseGenerator:
         ksu_tag, ksu_commit = self.get_ksu_info()
         configs = [f"- Android {k.split('-')[0].replace('android', '')} (Kernel {k.split('-')[1]})" for k in sorted(matrix.keys())]
         return '\n'.join([
-            f"## GKI Kernel with SukiSU & SUSFS {KERNEL_VERSION}", "",
+            f"## GKI Kernel with SukiSU & SUSFS {KERNEL_VERSION} ({BUILD_FLAVOR})", "",
             "### SukiSU Info",
             f"- Tag: `{ksu_tag}`",
             f"- Commit: `{ksu_commit}`", "",
             "### Supported Configurations",
             *configs, "",
             "### Features",
-            f"- SUSFS {KERNEL_VERSION}", "- Manual Syscall Hooks", "- Magic Mount Support", "- BBR Support", "- LZ4KD Support",
+            f"- SUSFS {KERNEL_VERSION}", "- KPM disabled by branch policy", "- Manual Syscall Hooks", "- Magic Mount Support", "- BBR Support", "- LZ4KD Support",
         ])
 
     def save_body(self, output_path: str = "RELEASE_BODY.md"):

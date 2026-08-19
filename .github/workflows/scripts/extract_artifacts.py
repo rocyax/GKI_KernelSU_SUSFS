@@ -10,6 +10,8 @@ def is_release_file(filename: str) -> bool:
     """判断是否为发布文件"""
     if not filename.startswith('android'):
         return False
+    if filename.endswith('-build-manifest.json') or filename.endswith('-SHA256SUMS.txt'):
+        return True
     # android...-boot-gz.img, android...-boot-lz4.img, android...-boot.img, android...-AnyKernel3.zip
     if filename.endswith('.zip') and 'AnyKernel3' in filename:
         return True

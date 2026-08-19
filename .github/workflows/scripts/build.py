@@ -42,6 +42,7 @@ DEFAULT_BUILD_MATRIX = {
         {"sub_level": "99", "os_patch_level": "2024-10"},
         {"sub_level": "124", "os_patch_level": "2025-02"},
         {"sub_level": "145", "os_patch_level": "2025-09"},
+        {"sub_level": "157", "os_patch_level": "2025-12"},
     ],
     "android15-6.6": [
         {"sub_level": "50", "os_patch_level": "2024-10"},
@@ -62,10 +63,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ksu-commit", default=None)
     parser.add_argument("--susfs-commit", default=None)
     parser.add_argument("--zram", action="store_true")
-    parser.add_argument("--kpm", action="store_true", help="Enable KPM post-link binary injection (off by default; blocked on android14/6.1)")
-    parser.add_argument("--kpm-experimental", action="store_true",
-                        help="Override KPM block on known-unsafe targets. "
-                             "Requires explicit acknowledgement of boot-failure risk.")
     parser.add_argument("--bbg", action="store_true")
     parser.add_argument("--op8e", action="store_true")
     parser.add_argument("--bbr", action="store_true")
@@ -88,14 +85,12 @@ def create_build_config(args: argparse.Namespace) -> BuildConfig:
     return BuildConfig(
         android_version=args.android or "android14",
         kernel_version=args.kernel or "6.1",
-        sub_level=args.sub_level or "124",
-        os_patch_level=args.os_patch or "2025-02",
+        sub_level=args.sub_level or "157",
+        os_patch_level=args.os_patch or "2025-12",
         kernelsu_version=args.ksu_version,
         kernelsu_commit=args.ksu_commit,
         susfs_commit=args.susfs_commit,
         use_zram=args.zram,
-        use_kpm=getattr(args, 'kpm', False),
-        kpm_experimental_override=getattr(args, 'kpm_experimental', False),
         use_bbg=args.bbg,
         support_op8e=args.op8e,
         set_default_bbr=args.bbr,
@@ -159,9 +154,8 @@ def build_matrix(matrix_key: str, args: argparse.Namespace, workspace: str) -> l
                 os_patch_level=cfg_data["os_patch_level"],
                 kernelsu_version=args.ksu_version,
                 kernelsu_commit=args.ksu_commit,
+                susfs_commit=args.susfs_commit,
                 use_zram=args.zram,
-                use_kpm=getattr(args, 'kpm', False),
-                kpm_experimental_override=getattr(args, 'kpm_experimental', False),
                 use_bbg=args.bbg,
                 support_op8e=args.op8e,
                 set_default_bbr=args.bbr,

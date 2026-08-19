@@ -1,4 +1,4 @@
-# GKI SukiSU-Ultra + SUSFS 构建系统
+# GKI SukiSU-Ultra + SUSFS no-KPM 构建系统
 
 ### 这是一个自动构建 GKI 内核的仓库
 
@@ -7,6 +7,8 @@
 > 第一次使用务必 **详细阅读** 以下内容，不要因为懒惰而占用他人时间！
 
 > 使用 Python 辅助构建系统，支持指定 SukiSU-Ultra/SUSFS commit 版本构建
+
+> `no-kpm` 分支永久禁用 `CONFIG_KPM`，不包含 KernelPatch post-link 二进制注入路径。
 
 
 ---
@@ -25,7 +27,7 @@
 #### 方式二：构建所有版本
 1. 选择 **Build Kernels**
 2. 点击 **Run workflow**
-3. 设置全局选项（KSU 版本、ZRAM、KPM 等）
+3. 设置全局选项（KSU 版本、ZRAM 等）
 4. 可选：指定 commit 版本
 
 ### 命令行本地构建
@@ -66,10 +68,10 @@ python build.py --list-matrix
 |---------|--------|------------|----------|
 | 12 | 5.10 | 136, 198, 209, 236, X (LTS) | 2022-11 ~ 2025-05 |
 | 13 | 5.15 | 74, 123, 148, 170, 178, 180 | 2023-01 ~ 2025-05 |
-| 14 | 6.1 | 78, 90, 99, 124, 145 | 2024-06 ~ 2025-09 |
+| 14 | 6.1 | 78, 90, 99, 124, 145, 157 | 2024-06 ~ 2025-12 |
 | 15 | 6.6 | 50, 66, 102 | 2024-10 ~ 2025-10 |
 
-总计 **19 个版本组合**
+总计 **20 个版本组合**
 
 ---
 
@@ -79,14 +81,13 @@ python build.py --list-matrix
 |------|------|--------|
 | `--android`, `-a` | Android 版本 (android12/13/14/15) | android14 |
 | `--kernel`, `-k` | Kernel 版本 (5.10/5.15/6.1/6.6) | 6.1 |
-| `--sub-level`, `-s` | Sub level 版本或 X (LTS) | 124 |
-| `--os-patch` | OS Patch Level | 2025-02 |
+| `--sub-level`, `-s` | Sub level 版本或 X (LTS) | 157 |
+| `--os-patch` | OS Patch Level | 2025-12 |
 | `--revision` | Android 12 Revision | - |
 | `--ksu-version` | SukiSU-Ultra 版本 (Stable/Dev) | Stable(标准) |
 | `--ksu-commit` | 指定 SukiSU-Ultra commit hash | latest |
 | `--susfs-commit` | 指定 SUSFS commit (hash 或 HEAD~N) | latest |
 | `--zram` | 启用 ZRAM (LZ4KD) | False |
-| `--no-kpm` | 禁用 KPM | False |
 | `--bbg` | 启用 Baseband-guard | False |
 | `--op8e` | 启用 OnePlus 8E 支持 | False |
 | `--bbr` | 设置 BBR 为默认拥塞算法 | False |
@@ -103,10 +104,12 @@ python build.py --list-matrix
 
 ## 下载
 
-1. **AnyKernel3.zip** - 下载即用！
+所有可发布文件只会出现在构建产物的 `final-artifacts` 集合中，并带有 `-nokpm` 标记、构建 manifest 和 SHA-256 清单。
+
+1. **AnyKernel3-nokpm.zip** - 下载即用！
    - 使用刷入软件，例如 [HorizonKernelFlasher](https://github.com/libxzr/HorizonKernelFlasher/releases) 进行刷写内核
 
-2. **boot.img** - 下载与你内核格式相匹配的（无压缩、gz、lz4）
+2. **boot-nokpm.img** - 下载与你内核格式相匹配的（无压缩、gz、lz4）
    - 使用 [Fastboot](https://magiskcn.com/) 刷入
 
 ---
@@ -119,7 +122,6 @@ python build.py --list-matrix
 | [SUSFS4](https://gitlab.com/simonpunk/susfs4ksu) | 内核层面辅助 KSU 隐藏的功能补丁 |
 | [BBR](https://blog.thinkin.top/archives/ke-pu-bbrdao-di-shi-shi-me) | TCP 拥塞控制算法 |
 | [LZ4KD](https://github.com/ShirkNeko/SukiSU_patch/tree/main/other) | 来自华为源码的 ZRAM 算法 |
-| [KPM](https://github.com/bmax121/KernelPatch) | 内核模块支持 |
 | [Baseband-guard](https://github.com/vc-teahouse/Baseband-guard) | 基带安全防护 |
 
 <details>
@@ -147,10 +149,12 @@ LZ4K、LZ4HC、deflate、842、lz4k_oplus
    - 物理键组合：电源+音量-
    - 或 ADB 命令：`adb reboot bootloader`
 
-2. 执行刷写命令
+2. 新构建必须先临时启动验证
 ```bash
-fastboot flash boot <boot.img文件全称>
+fastboot boot <带有-nokpm标记的boot.img文件全称>
 ```
+
+确认系统、ADB、root 和核心硬件功能正常后，再单独评估是否永久刷入。恢复时应使用与当前系统版本完全一致的官方 boot/init_boot 或完整 Factory Image。
 
 ---
 

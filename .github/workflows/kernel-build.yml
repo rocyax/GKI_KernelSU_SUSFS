@@ -1,4 +1,4 @@
-name: Kernel Build
+name: Kernel Build (no-KPM)
 
 permissions:
   contents: write
@@ -16,7 +16,7 @@ on:
           - android13
           - android14
           - android15
-        default: android13
+        default: android14
       kernel_version:
         description: 'Kernel 版本'
         required: true
@@ -26,17 +26,17 @@ on:
           - "5.15"
           - "6.1"
           - "6.6"
-        default: "5.15"
+        default: "6.1"
       sub_level:
         description: 'Sub Level 版本'
         required: true
         type: string
-        default: '124'
+        default: '157'
       os_patch_level:
         description: 'OS Patch Level'
         required: true
         type: string
-        default: '2025-02'
+        default: '2025-12'
       revision:
         description: 'Android 12 Revision (可选)'
         required: false
@@ -68,16 +68,6 @@ on:
       use_zram:
         description: '启用 ZRAM (LZ4KD)'
         required: true
-        type: boolean
-        default: false
-      use_kpm:
-        description: '启用 KPM (实验性 post-link 二进制注入; android14/6.1 已禁用)'
-        required: true
-        type: boolean
-        default: false
-      kpm_experimental_override:
-        description: '强制在已封锁目标上启用 KPM (危险: 可能导致无法启动)'
-        required: false
         type: boolean
         default: false
       BBG:
@@ -128,6 +118,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
+      - name: Verify no-KPM branch
+        run: test "$GITHUB_REF_NAME" = "no-kpm"
+
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -167,8 +160,6 @@ jobs:
           ARGS="$ARGS --ksu-version ${{ github.event.inputs.kernelsu_version }}"
 
           [ "${{ github.event.inputs.use_zram }}" = "true" ] && ARGS="$ARGS --zram"
-          [ "${{ github.event.inputs.use_kpm }}" = "true" ] && ARGS="$ARGS --kpm"
-          [ "${{ github.event.inputs.kpm_experimental_override }}" = "true" ] && ARGS="$ARGS --kpm-experimental"
           [ "${{ github.event.inputs.BBG }}" = "true" ] && ARGS="$ARGS --bbg"
           [ "${{ github.event.inputs.supp_op }}" = "true" ] && ARGS="$ARGS --op8e"
           [ "${{ github.event.inputs.set_defbbr }}" = "true" ] && ARGS="$ARGS --bbr"
@@ -182,19 +173,22 @@ jobs:
       - name: Prepare artifacts
         run: |
           mkdir -p artifacts
-          find /tmp/gki-build -name "android*.zip" -type f -exec cp {} artifacts/ \;
-          find /tmp/gki-build -name "android*.img" -type f -exec cp {} artifacts/ \;
+          find /tmp/gki-build -path "*/final-artifacts/*" -type f -exec cp {} artifacts/ \;
+          test -n "$(ls -A artifacts/)" || { echo "没有找到最终 no-KPM 产物"; exit 1; }
+          ls -la artifacts/
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: kernel-${{ github.event.inputs.android_version }}-${{ github.event.inputs.kernel_version }}-${{ github.event.inputs.sub_level }}
+          name: kernel-${{ github.event.inputs.android_version }}-${{ github.event.inputs.kernel_version }}-${{ github.event.inputs.sub_level }}-nokpm
           path: artifacts/*
 
       - name: Generate checksums
         run: |
           echo "=== Creating checksums ==="
-          sha256sum artifacts/* > SHA256SUMS.txt
+          CHECKSUM_FILE=$(find artifacts -maxdepth 1 -name "*-SHA256SUMS.txt" -type f -print -quit)
+          test -n "$CHECKSUM_FILE" || { echo "缺少构建器生成的 SHA256SUMS"; exit 1; }
+          cp "$CHECKSUM_FILE" SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Send Telegram Notification
@@ -212,5 +206,4 @@ jobs:
             "${{ github.event.inputs.os_patch_level }}" \
             "${{ github.event.inputs.kernelsu_version }}" \
             "${{ github.event.inputs.use_zram }}" \
-            "${{ github.event.inputs.use_kpm }}" \
-            "../../SHA256SUMS.txt"
+            "../../../SHA256SUMS.txt"
