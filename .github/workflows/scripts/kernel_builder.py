@@ -2,6 +2,8 @@ import os
 import subprocess
 import logging
 import re
+import shlex
+import shutil
 from pathlib import Path
 from typing import Optional, Callable
 from dataclasses import dataclass, field
@@ -128,6 +130,68 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
     def _chdir(self, path: Path):
         os.chdir(path)
         self.shell.cwd = str(path)
+
+    def _apply_patch_strict(self, patch_file: Path, source_dir: Path, label: str):
+        """Apply a patch without fuzzy matching and stop on any rejected hunk."""
+        self._chdir(source_dir)
+        result = self._run_cmd(
+            f"patch --batch --forward -p1 --fuzz=0 < {shlex.quote(str(patch_file))}",
+            check=False,
+        )
+        if result.returncode == 0:
+            return
+
+        rejects = sorted(source_dir.rglob("*.rej"))
+        for reject in rejects:
+            try:
+                reject_name = reject.relative_to(source_dir)
+                reject_content = reject.read_text(errors="replace")
+            except OSError as exc:
+                logger.error("无法读取补丁拒绝文件 %s: %s", reject, exc)
+                continue
+            logger.error("=== %s PATCH REJECT: %s ===\n%s", label, reject_name, reject_content)
+
+        raise RuntimeError(f"{label} 补丁未能完整应用，拒绝继续构建部分打补丁的内核")
+
+    @staticmethod
+    def _adapt_susfs_patch_for_android_trace_hook(patch_content: str,
+                                                   namespace_content: str) -> tuple[str, bool]:
+        """Refresh the known namespace.c header hunk used by Android 14/6.1."""
+        source_context = (
+            '#include "pnode.h"\n'
+            '#include "internal.h"\n'
+            '#include <trace/hooks/blk.h>\n'
+        )
+        if source_context not in namespace_content:
+            return patch_content, False
+
+        namespace_marker = "diff --git a/fs/namespace.c b/fs/namespace.c\n"
+        before, marker, remaining = patch_content.partition(namespace_marker)
+        if not marker:
+            return patch_content, False
+
+        namespace_patch, next_marker, after = remaining.partition("\ndiff --git ")
+        old_header = "@@ -32,10 +32,21 @@"
+        old_context = "".join([
+            ' #include "pnode.h"\n',
+            ' #include "internal.h"\n',
+            " \n",
+            "+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
+        ])
+        new_context = "".join([
+            ' #include "pnode.h"\n',
+            ' #include "internal.h"\n',
+            ' #include <trace/hooks/blk.h>\n',
+            " \n",
+            "+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
+        ])
+        if old_header not in namespace_patch or old_context not in namespace_patch:
+            return patch_content, False
+
+        namespace_patch = namespace_patch.replace(old_header, "@@ -32,11 +32,22 @@", 1)
+        namespace_patch = namespace_patch.replace(old_context, new_context, 1)
+        suffix = f"{next_marker}{after}" if next_marker else ""
+        return f"{before}{marker}{namespace_patch}{suffix}", True
 
     def _apply_susfs_commit(self):
         if not self.config.susfs_commit or not self.susfs_dir.exists():
@@ -286,27 +350,47 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         self._chdir(self.work_dir)
         common_dir = self.work_dir / "common"
         susfs_patch = self.susfs_dir / "kernel_patches" / self.config.get_susfs_patch_filename()
-        if susfs_patch.exists():
-            self._run_cmd(f"cp {susfs_patch} {common_dir}/", check=False)
+        if not susfs_patch.exists():
+            raise RuntimeError(f"找不到 SUSFS 补丁: {susfs_patch}")
+
+        patch_file = common_dir / self.config.get_susfs_patch_filename()
+        shutil.copy2(susfs_patch, patch_file)
+
         for src, dst in [
             (self.susfs_dir / "kernel_patches/fs", common_dir / "fs/"),
             (self.susfs_dir / "kernel_patches/include/linux", common_dir / "include/linux/"),
         ]:
-            if src.exists():
-                self._run_cmd(f"cp -r {src}/* {dst}", check=False)
-        if susfs_patch.exists():
-            patch_file = common_dir / self.config.get_susfs_patch_filename()
-            if patch_file.exists():
-                self._chdir(common_dir)
-                self._run_cmd(f"patch -p1 --fuzz=3 < {patch_file}", check=False)
-                self._chdir(self.work_dir)
+            if not src.exists():
+                raise RuntimeError(f"找不到 SUSFS 源文件目录: {src}")
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+
+        namespace_file = common_dir / "fs/namespace.c"
+        patch_content = patch_file.read_text()
+        namespace_content = namespace_file.read_text(errors="replace")
+        patch_content, adapted = self._adapt_susfs_patch_for_android_trace_hook(
+            patch_content, namespace_content
+        )
+        if adapted:
+            logger.info("已刷新 SUSFS namespace.c 补丁上下文以兼容 Android trace hook")
+            patch_file.write_text(patch_content)
+
+        self._apply_patch_strict(patch_file, common_dir, "SUSFS")
+        self._chdir(self.work_dir)
 
     def apply_sukisu_patches(self):
         logger.info("=== 应用 SukiSU 补丁 ===")
-        self._chdir(self.work_dir / "common")
+        common_dir = self.work_dir / "common"
+        self._chdir(common_dir)
         hooks_patch = self.sukisu_patch_dir / "69_hide_stuff.patch"
-        if hooks_patch.exists():
-            self._run_cmd(f"cp {hooks_patch} . && patch -p1 -F 3 < 69_hide_stuff.patch", check=False)
+        if self.config.android_version == "android14" and self.config.kernel_version == "6.1":
+            logger.warning(
+                "跳过 69_hide_stuff.patch：它使用旧版 SUSFS task_mmu 接口，"
+                "无法安全应用到 Android 14/6.1 与当前 SUSFS"
+            )
+            return
+        if not hooks_patch.exists():
+            raise RuntimeError(f"找不到 SukiSU 补丁: {hooks_patch}")
+        self._apply_patch_strict(hooks_patch, common_dir, "SukiSU 69_hide_stuff")
 
     def apply_zram_patches(self):
         if not self.config.use_zram:
