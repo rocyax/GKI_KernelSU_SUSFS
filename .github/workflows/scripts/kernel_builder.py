@@ -2,6 +2,7 @@ import os
 import subprocess
 import logging
 import re
+import hashlib
 import shlex
 import shutil
 from pathlib import Path
@@ -10,7 +11,7 @@ from dataclasses import dataclass, field
 
 from config import (BuildConfig, KSU_REPO_CONFIG, SUSFS_REPO_CONFIG, SUKISU_PATCH_REPO_CONFIG,
                    ANYKERNEL_CONFIG, KERNEL_PATCHES_CONFIG, BBG_CONFIG, TOOLCHAIN_CONFIG,
-                   LEGACY_FIXES, OP8E_PATCH_URL, KPM_PATCH_URL)
+                   LEGACY_FIXES, OP8E_PATCH_URL, KPM_PATCH_URL, KPM_PATCH_SHA256)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -130,6 +131,14 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
     def _chdir(self, path: Path):
         os.chdir(path)
         self.shell.cwd = str(path)
+
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
 
     def _apply_patch_strict(self, patch_file: Path, source_dir: Path, label: str):
         """Apply a patch without fuzzy matching and stop on any rejected hunk."""
@@ -328,22 +337,63 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         logger.info("=== 添加 Baseband-guard ===")
         common_dir = self.work_dir / "common"
         if not common_dir.exists():
-            return
+            raise RuntimeError(f"找不到 Baseband-guard 目标目录: {common_dir}")
         self._chdir(common_dir)
-        self._run_cmd(f"wget -O- {BBG_CONFIG['setup_script']} | bash", check=False)
+        result = self._run_cmd(
+            f"curl --fail --location --silent --show-error "
+            f"{shlex.quote(BBG_CONFIG['setup_script'])} | bash",
+            check=False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError("Baseband-guard 安装脚本执行失败")
+
+        bbg_dir = common_dir / "Baseband-guard"
+        bbg_link = common_dir / "security/baseband-guard"
+        if not bbg_dir.is_dir() or not bbg_link.is_symlink():
+            raise RuntimeError("Baseband-guard 安装结果不完整")
+
         config_file = common_dir / "arch/arm64/configs/gki_defconfig"
-        if config_file.exists():
-            with open(config_file, "a") as f:
-                f.write("CONFIG_BBG=y\n")
+        if not config_file.exists():
+            raise RuntimeError(f"找不到 Baseband-guard defconfig: {config_file}")
+        with open(config_file, "a") as f:
+            f.write("CONFIG_BBG=y\n")
+
         kconfig_file = common_dir / "security/Kconfig"
-        if kconfig_file.exists():
-            with open(kconfig_file, "r") as f:
-                content = f.read()
-            content = re.sub(r'(config LSM.*?)(default .*)(\n.*?help)',
-                           lambda m: m.group(1) + ('lockdown,baseband_guard' if 'lockdown' in m.group(2) and 'baseband_guard' not in m.group(2) else m.group(2)) + m.group(3),
-                           content, flags=re.DOTALL)
-            with open(kconfig_file, "w") as f:
-                f.write(content)
+        if not kconfig_file.exists():
+            raise RuntimeError(f"找不到 Baseband-guard Kconfig: {kconfig_file}")
+        with open(kconfig_file, "r") as f:
+            content = f.read()
+
+        lsm_section_match = re.search(
+            r'^config LSM\n.*?(?=^config\s|\Z)',
+            content,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        if not lsm_section_match:
+            raise RuntimeError("无法定位 Baseband-guard 所需的 config LSM")
+
+        lsm_section = lsm_section_match.group(0)
+        updated_section, replacements = re.subn(
+            r'^(\s*default\s+")(?=[^"\n]*selinux)(?![^"\n]*baseband_guard)'
+            r'([^"\n]*)(".*)$',
+            lambda match: (
+                match.group(1)
+                + match.group(2).replace("selinux", "selinux,baseband_guard", 1)
+                + match.group(3)
+            ),
+            lsm_section,
+            flags=re.MULTILINE,
+        )
+        if replacements == 0 and "baseband_guard" not in lsm_section:
+            raise RuntimeError("无法把 baseband_guard 加入 CONFIG_LSM 默认值")
+
+        content = (
+            content[:lsm_section_match.start()]
+            + updated_section
+            + content[lsm_section_match.end():]
+        )
+        with open(kconfig_file, "w") as f:
+            f.write(content)
 
     def apply_susfs_patches(self):
         logger.info("=== 应用 SUSFS 补丁 ===")
@@ -396,20 +446,24 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         if not self.config.use_zram:
             return
         logger.info("=== 应用 ZRAM (LZ4KD) 补丁 ===")
-        self._chdir(self.work_dir / "common")
+        common_dir = self.work_dir / "common"
+        self._chdir(common_dir)
         for src in [
             (self.sukisu_patch_dir / "other/zram/lz4k/include/linux", "include/linux/"),
             (self.sukisu_patch_dir / "other/zram/lz4k/lib", "lib/"),
             (self.sukisu_patch_dir / "other/zram/lz4k/crypto", "crypto/"),
             (self.sukisu_patch_dir / "other/zram/lz4k_oplus", "lib/"),
         ]:
-            if src[0].exists():
-                self._run_cmd(f"cp -r {src[0]}/* {src[1]}", check=False)
+            if not src[0].exists():
+                raise RuntimeError(f"找不到 ZRAM 源文件目录: {src[0]}")
+            shutil.copytree(src[0], common_dir / src[1], dirs_exist_ok=True)
+
         zram_patch_dir = self.sukisu_patch_dir / f"other/zram/zram_patch/{self.config.kernel_version}"
         for patch in ["lz4kd.patch", "lz4k_oplus.patch"]:
             p = zram_patch_dir / patch
-            if p.exists():
-                self._run_cmd(f"patch -p1 -F 3 < {p}", check=False)
+            if not p.exists():
+                raise RuntimeError(f"找不到 ZRAM 补丁: {p}")
+            self._apply_patch_strict(p, common_dir, f"ZRAM {patch}")
 
     def apply_task_mmu_fixes(self):
         logger.info("=== 应用 task_mmu.c 修复 ===")
@@ -685,11 +739,78 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
             image_dir = self.work_dir / "bazel-bin/common/kernel_aarch64"
 
         if not image_dir.exists():
-            return
+            raise RuntimeError(f"找不到 KPM 目标目录: {image_dir}")
         self._chdir(image_dir)
-        self._run_cmd(f"curl -LSs {KPM_PATCH_URL} -o patch && chmod 777 patch && ./patch", check=False)
-        if (image_dir / "oImage").exists():
-            self._run_cmd("mv oImage Image", check=False)
+
+        image = image_dir / "Image"
+        if not image.exists():
+            raise RuntimeError(f"找不到 KPM 目标 Image: {image}")
+
+        patcher = image_dir / "kpm_patcher"
+        result = self._run_cmd(
+            f"curl --fail --location --silent --show-error "
+            f"{shlex.quote(KPM_PATCH_URL)} -o {shlex.quote(str(patcher))}",
+            check=False,
+        )
+        if result.returncode != 0 or not patcher.exists():
+            raise RuntimeError("KPM 修补器下载失败")
+
+        patcher_digest = self._sha256_file(patcher)
+        if patcher_digest != KPM_PATCH_SHA256:
+            raise RuntimeError(
+                f"KPM 修补器 SHA-256 不匹配: {patcher_digest}"
+            )
+        patcher.chmod(0o755)
+
+        original_digest = self._sha256_file(image)
+        output_image = image_dir / "oImage"
+        if output_image.exists():
+            output_image.unlink()
+
+        result = self._run_cmd("./kpm_patcher", check=False)
+        if result.returncode != 0:
+            raise RuntimeError(f"KPM 修补器执行失败，退出码: {result.returncode}")
+        if not output_image.exists() or output_image.stat().st_size == 0:
+            raise RuntimeError("KPM 修补器未生成有效的 oImage")
+
+        patched_digest = self._sha256_file(output_image)
+        if patched_digest == original_digest:
+            raise RuntimeError("KPM 修补后的 Image 与原始 Image 完全相同")
+
+        os.replace(output_image, image)
+        logger.info(
+            "KPM Image 修补完成: %s -> %s",
+            original_digest,
+            patched_digest,
+        )
+
+        lz4_image = image_dir / "Image.lz4"
+        if lz4_image.exists():
+            lz4_output = image_dir / "Image.lz4.kpm"
+            lz4_verify = image_dir / ".Image.lz4.verify"
+            for temporary in [lz4_output, lz4_verify]:
+                if temporary.exists():
+                    temporary.unlink()
+
+            result = self._run_cmd(
+                "lz4 -l -12 --favor-decSpeed Image Image.lz4.kpm",
+                check=False,
+            )
+            if result.returncode != 0 or not lz4_output.exists():
+                raise RuntimeError("无法为 KPM Image 重新生成 Image.lz4")
+
+            result = self._run_cmd(
+                "lz4 --decompress --force Image.lz4.kpm .Image.lz4.verify",
+                check=False,
+            )
+            if result.returncode != 0 or not lz4_verify.exists():
+                raise RuntimeError("无法验证重新生成的 KPM Image.lz4")
+            if self._sha256_file(lz4_verify) != patched_digest:
+                raise RuntimeError("KPM Image.lz4 解压后与修补 Image 不一致")
+
+            os.replace(lz4_output, lz4_image)
+            lz4_verify.unlink()
+            logger.info("已基于 KPM Image 重新生成并验证 Image.lz4")
 
     def prepare_boot_images(self) -> list:
         logger.info("=== 准备启动镜像 ===")
@@ -745,10 +866,31 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
             cmd = f"$MKBOOTIMG --header_version 4 --kernel {kernel_file} --output {output_file}"
             if has_ramdisk:
                 cmd += f" --ramdisk out/ramdisk --os_version 12.0.0 --os_patch_level {self.config.os_patch_level}"
-            self._run_cmd(cmd, check=False)
-            self._run_cmd(f"$AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image {output_file} --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH", check=False)
+            result = self._run_cmd(cmd, check=False)
+            if result.returncode != 0 or not (bootimgs_dir / output_file).exists():
+                raise RuntimeError(f"生成 {output_file} 失败")
+
+            key_path = self.env.get("BOOT_SIGN_KEY_PATH")
+            avb_cmd = (
+                f"$AVBTOOL add_hash_footer --partition_name boot "
+                f"--partition_size $((64 * 1024 * 1024)) --image {output_file}"
+            )
+            if key_path and Path(key_path).is_file() and Path(key_path).stat().st_size > 0:
+                avb_cmd += (
+                    f" --algorithm SHA256_RSA2048"
+                    f" --key {shlex.quote(key_path)}"
+                )
+            else:
+                avb_cmd += " --algorithm NONE"
+
+            result = self._run_cmd(avb_cmd, check=False)
+            if result.returncode != 0:
+                raise RuntimeError(f"为 {output_file} 添加 AVB hash footer 失败")
+            if (bootimgs_dir / output_file).stat().st_size != 64 * 1024 * 1024:
+                raise RuntimeError(f"{output_file} 未生成预期的 64 MiB AVB 镜像")
+
             dest = self.work_dir / f"{self.config.android_version}-{self.config.kernel_version}.{self.config.sub_level}-{self.config.os_patch_level}-{output_file}"
-            self._run_cmd(f"cp {output_file} {dest}", check=False)
+            shutil.copy2(bootimgs_dir / output_file, dest)
             artifacts.append(str(dest))
 
     def create_anykernel_zips(self) -> list:
