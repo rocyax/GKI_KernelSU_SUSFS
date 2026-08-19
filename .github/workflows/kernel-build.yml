@@ -71,10 +71,15 @@ on:
         type: boolean
         default: false
       use_kpm:
-        description: '启用 KPM'
+        description: '启用 KPM (实验性 post-link 二进制注入; android14/6.1 已禁用)'
         required: true
         type: boolean
-        default: true
+        default: false
+      kpm_experimental_override:
+        description: '强制在已封锁目标上启用 KPM (危险: 可能导致无法启动)'
+        required: false
+        type: boolean
+        default: false
       BBG:
         description: '启用 Baseband-guard'
         required: true
@@ -162,7 +167,8 @@ jobs:
           ARGS="$ARGS --ksu-version ${{ github.event.inputs.kernelsu_version }}"
 
           [ "${{ github.event.inputs.use_zram }}" = "true" ] && ARGS="$ARGS --zram"
-          [ "${{ github.event.inputs.use_kpm }}" = "false" ] && ARGS="$ARGS --no-kpm"
+          [ "${{ github.event.inputs.use_kpm }}" = "true" ] && ARGS="$ARGS --kpm"
+          [ "${{ github.event.inputs.kpm_experimental_override }}" = "true" ] && ARGS="$ARGS --kpm-experimental"
           [ "${{ github.event.inputs.BBG }}" = "true" ] && ARGS="$ARGS --bbg"
           [ "${{ github.event.inputs.supp_op }}" = "true" ] && ARGS="$ARGS --op8e"
           [ "${{ github.event.inputs.set_defbbr }}" = "true" ] && ARGS="$ARGS --bbr"

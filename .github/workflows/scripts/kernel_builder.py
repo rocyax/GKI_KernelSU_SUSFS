@@ -11,7 +11,9 @@ from dataclasses import dataclass, field
 
 from config import (BuildConfig, KSU_REPO_CONFIG, SUSFS_REPO_CONFIG, SUKISU_PATCH_REPO_CONFIG,
                    ANYKERNEL_CONFIG, KERNEL_PATCHES_CONFIG, BBG_CONFIG, TOOLCHAIN_CONFIG,
-                   LEGACY_FIXES, OP8E_PATCH_URL, KPM_PATCH_URL, KPM_PATCH_SHA256)
+                   LEGACY_FIXES, OP8E_PATCH_URL, KPM_PATCH_URL, KPM_PATCH_SHA256,
+                   KPM_PATCH_COMMIT, KPM_BLOCKED_TARGETS, KPM_EXPERIMENTAL_TARGETS,
+                   KPM_FATAL_WARNING_PATTERNS, KPM_SUPERKEY_ADVISORY)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -64,7 +66,8 @@ class KernelBuilder:
     KERNEL_CONFIG_TEMPLATE = """
 # === KernelSU Config ===
 CONFIG_KSU=y
-CONFIG_KPM=y
+# CONFIG_KPM is set conditionally by _configure_kpm() based on use_kpm flag.
+# Do NOT add CONFIG_KPM here; it would override the conditional setting.
 CONFIG_KSU_SUSFS_SUS_SU=n
 
 # === TMPFS Config ===
@@ -116,6 +119,7 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         self.kernel_patches_dir = self.workspace / "kernel_patches"
         self.toolchain_dir = self.workspace / "toolchain"
         self.mkbootimg_dir = self.workspace / "mkbootimg"
+        self.kpm_was_patched = False
         self._setup_env()
 
     def _setup_env(self):
@@ -517,6 +521,8 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
             else:
                 f.write("CONFIG_KSU_SUSFS_SUS_PATH=n\n")
 
+        self._configure_kpm()
+
         if self.config.use_zram:
             self._configure_zram()
             self._configure_bazel()
@@ -532,6 +538,23 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
             content = content.replace("check_defconfig", "")
             with open(build_config, "w") as f:
                 f.write(content)
+
+    def _configure_kpm(self):
+        """Write CONFIG_KPM=y or CONFIG_KPM=n based on use_kpm.
+
+        CONFIG_KPM must be set explicitly so a 'KPM disabled' build cannot
+        silently carry an active KPM configuration.  Previously the template
+        always wrote CONFIG_KPM=y, meaning --no-kpm only skipped the post-link
+        patch while the compiled kernel still had KPM support built in.
+        """
+        config_file = self.work_dir / "common/arch/arm64/configs/gki_defconfig"
+        if not config_file.exists():
+            logger.warning("gki_defconfig not found, skipping CONFIG_KPM write")
+            return
+        value = "y" if self.config.use_kpm else "n"
+        with open(config_file, "a") as f:
+            f.write(f"CONFIG_KPM={value}\n")
+        logger.info("Wrote CONFIG_KPM=%s to defconfig (use_kpm=%s)", value, self.config.use_kpm)
 
     def _configure_zram(self):
         config_file = self.work_dir / "common/arch/arm64/configs/gki_defconfig"
@@ -677,14 +700,22 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         
         logger.info("关键配置状态:")
         for prefix, name in key_configs.items():
-            found = [c for c in config_lines if c.startswith(prefix)]
-            if found:
+            # Match prefix= followed by y/m (enabled) vs n (disabled/not set)
+            enabled = [c for c in config_lines
+                       if c.startswith(prefix + "=") and c.split("=", 1)[1].strip() in ("y", "m")]
+            present = [c for c in config_lines if c.startswith(prefix + "=")]
+            if enabled:
                 status = "已启用"
+            elif present:
+                status = "已禁用"
             else:
                 status = "未配置"
             logger.info(f"  [{status}] {name}")
-            if found:
-                for f in sorted(found):
+            if enabled:
+                for f in sorted(enabled):
+                    logger.info(f"      -> {f}")
+            elif present:
+                for f in sorted(present):
                     logger.info(f"      -> {f}")
         
         # 显示 ZRAM 相关配置
@@ -727,9 +758,114 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
             logger.error(f"编译过程出错: {e}")
             return False
 
+    # -----------------------------------------------------------------------
+    # KPM patcher warning patterns that indicate the binary patch is unsafe.
+    # Compiled from KPM_FATAL_WARNING_PATTERNS in config.py.
+    # -----------------------------------------------------------------------
+    _KPM_FATAL_RE: list = []   # populated lazily in patch_kpm_image()
+
+    @staticmethod
+    def _parse_patcher_output(output: str) -> list[str]:
+        """Return a list of fatal warning lines found in patcher output.
+
+        Matches are case-insensitive.  An empty list means no fatal warnings.
+        """
+        import re as _re
+        found = []
+        for pattern in KPM_FATAL_WARNING_PATTERNS:
+            for line in output.splitlines():
+                if _re.search(pattern, line, _re.IGNORECASE):
+                    found.append(line.strip())
+                    break   # one match per pattern is enough
+        return found
+
+    def _write_kpm_manifest(self, image_dir: Path, original_digest: str,
+                            patched_digest: str, patcher_output: str):
+        """Write a JSON manifest recording every verifiable fact about a
+        KPM-patched build so that CI validation is semantic, not just structural.
+        """
+        import json, datetime
+        target = (self.config.android_version, self.config.kernel_version)
+        # Redact known sensitive values from patcher output before storing.
+        from config import KPM_KNOWN_INSECURE_SUPERKEY
+        redacted_output = patcher_output.replace(KPM_KNOWN_INSECURE_SUPERKEY, "<redacted>") if patcher_output else ""
+
+        manifest = {
+            "manifest_version": 1,
+            "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "build": {
+                "android_version": self.config.android_version,
+                "kernel_version": self.config.kernel_version,
+                "sub_level": self.config.sub_level,
+                "os_patch_level": self.config.os_patch_level,
+                "kernelsu_commit": self.config.kernelsu_commit or None,
+                "kernelsu_commit_note": (
+                    "Fetched from floating main branch — exact commit unresolved"
+                    if not self.config.kernelsu_commit else None
+                ),
+                "susfs_commit": self.config.susfs_commit or None,
+                "susfs_commit_note": (
+                    "Fetched from floating branch — exact commit unresolved"
+                    if not self.config.susfs_commit else None
+                ),
+            },
+            "kpm": {
+                "patching_ran": True,
+                "patcher_repo": "https://github.com/ShirkNeko/SukiSU_patch",
+                "patcher_commit": KPM_PATCH_COMMIT,
+                "patcher_sha256": KPM_PATCH_SHA256,
+                "original_image_sha256": original_digest,
+                "patched_image_sha256": patched_digest,
+                "is_blocked_target": target in KPM_BLOCKED_TARGETS,
+                "is_experimental_target": target in KPM_EXPERIMENTAL_TARGETS,
+                "experimental_override": self.config.kpm_experimental_override,
+                "superkey_advisory": KPM_SUPERKEY_ADVISORY,
+                "patcher_output_redacted": redacted_output,
+            },
+            "safety": {
+                "device_runtime_validated": False,
+                "structural_check_only": True,
+                "note": (
+                    "Structural checks (patcher exit code, oImage existence, "
+                    "LZ4 round-trip) have passed.  No device boot test was "
+                    "performed.  Treat this artifact as UNTESTED until "
+                    "successful fastboot-boot validation is confirmed."
+                ),
+            },
+        }
+        manifest_path = image_dir / "kpm_build_manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2))
+        logger.info("KPM build manifest written to %s", manifest_path)
+
     def patch_kpm_image(self):
-        if not self.config.use_kpm or self.config.kernel_version == "6.6":
+        if self.config.kernel_version == "6.6":
+            if self.config.use_kpm:
+                raise RuntimeError(
+                    "KPM post-link patching is not implemented for kernel 6.6. "
+                    "Set use_kpm=False for this target."
+                )
             return
+        if not self.config.use_kpm:
+            return
+
+        # Belt-and-suspenders: the BuildConfig constructor already rejects
+        # blocked targets, but re-check here in case the object was mutated.
+        target = (self.config.android_version, self.config.kernel_version)
+        if target in KPM_BLOCKED_TARGETS and not self.config.kpm_experimental_override:
+            raise RuntimeError(
+                f"KPM post-link patching is blocked for {target}. "
+                f"Set kpm_experimental_override=True to override."
+            )
+        if target in KPM_EXPERIMENTAL_TARGETS or (
+                target in KPM_BLOCKED_TARGETS and self.config.kpm_experimental_override):
+            logger.warning("=" * 70)
+            logger.warning("EXPERIMENTAL KPM BUILD: target %s/%s has not been",
+                           self.config.android_version, self.config.kernel_version)
+            logger.warning("device-validated with the post-link binary patch.")
+            logger.warning("=" * 70)
+
+        logger.warning(KPM_SUPERKEY_ADVISORY)
+
         logger.info("=== 修补 Image 文件 (KPM) ===")
         self._chdir(self.work_dir)
 
@@ -745,6 +881,14 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         image = image_dir / "Image"
         if not image.exists():
             raise RuntimeError(f"找不到 KPM 目标 Image: {image}")
+
+        # Proactively delete any pre-existing Image.lz4 so a stale unpatched
+        # file can never survive into the artifact directory.  We will
+        # regenerate it from the patched Image after the patch succeeds.
+        lz4_image = image_dir / "Image.lz4"
+        if lz4_image.exists():
+            lz4_image.unlink()
+            logger.info("Deleted pre-existing Image.lz4 to prevent stale artefact")
 
         patcher = image_dir / "kpm_patcher"
         result = self._run_cmd(
@@ -767,9 +911,32 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         if output_image.exists():
             output_image.unlink()
 
-        result = self._run_cmd("./kpm_patcher", check=False)
-        if result.returncode != 0:
-            raise RuntimeError(f"KPM 修补器执行失败，退出码: {result.returncode}")
+        # Capture patcher stdout+stderr so we can parse for fatal warnings.
+        # The patcher may exit 0 while still reporting CFI/relocation errors
+        # that guarantee a boot failure.
+        patcher_result = self._run_cmd(
+            "./kpm_patcher",
+            check=False,
+            capture_output=True,
+        )
+        patcher_output = (patcher_result.stdout or "") + (patcher_result.stderr or "")
+        if patcher_output.strip():
+            logger.info("KPM patcher output:\n%s", patcher_output)
+
+        # Fail immediately on any known-fatal warning pattern.
+        fatal_warnings = self._parse_patcher_output(patcher_output)
+        if fatal_warnings:
+            raise RuntimeError(
+                "KPM patcher produced fatal warning(s) that indicate the "
+                "patched kernel will not boot safely:\n"
+                + "\n".join(f"  • {w}" for w in fatal_warnings)
+                + "\n\nAborting to prevent another unbootable image. "
+                "Resolve the relocation/CFI/PAC incompatibility before "
+                "retrying."
+            )
+
+        if patcher_result.returncode != 0:
+            raise RuntimeError(f"KPM 修补器执行失败，退出码: {patcher_result.returncode}")
         if not output_image.exists() or output_image.stat().st_size == 0:
             raise RuntimeError("KPM 修补器未生成有效的 oImage")
 
@@ -784,33 +951,37 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
             patched_digest,
         )
 
-        lz4_image = image_dir / "Image.lz4"
-        if lz4_image.exists():
-            lz4_output = image_dir / "Image.lz4.kpm"
-            lz4_verify = image_dir / ".Image.lz4.verify"
-            for temporary in [lz4_output, lz4_verify]:
-                if temporary.exists():
-                    temporary.unlink()
+        # Regenerate Image.lz4 from the patched Image and round-trip verify.
+        # Image.lz4 was deleted above, so this file is guaranteed to come
+        # from the patched Image.
+        lz4_output = image_dir / "Image.lz4.kpm"
+        lz4_verify = image_dir / ".Image.lz4.verify"
+        for temporary in [lz4_output, lz4_verify]:
+            if temporary.exists():
+                temporary.unlink()
 
-            result = self._run_cmd(
-                "lz4 -l -12 --favor-decSpeed Image Image.lz4.kpm",
-                check=False,
-            )
-            if result.returncode != 0 or not lz4_output.exists():
-                raise RuntimeError("无法为 KPM Image 重新生成 Image.lz4")
+        result = self._run_cmd(
+            "lz4 -l -12 --favor-decSpeed Image Image.lz4.kpm",
+            check=False,
+        )
+        if result.returncode != 0 or not lz4_output.exists():
+            raise RuntimeError("无法为 KPM Image 重新生成 Image.lz4")
 
-            result = self._run_cmd(
-                "lz4 --decompress --force Image.lz4.kpm .Image.lz4.verify",
-                check=False,
-            )
-            if result.returncode != 0 or not lz4_verify.exists():
-                raise RuntimeError("无法验证重新生成的 KPM Image.lz4")
-            if self._sha256_file(lz4_verify) != patched_digest:
-                raise RuntimeError("KPM Image.lz4 解压后与修补 Image 不一致")
+        result = self._run_cmd(
+            "lz4 --decompress --force Image.lz4.kpm .Image.lz4.verify",
+            check=False,
+        )
+        if result.returncode != 0 or not lz4_verify.exists():
+            raise RuntimeError("无法验证重新生成的 KPM Image.lz4")
+        if self._sha256_file(lz4_verify) != patched_digest:
+            raise RuntimeError("KPM Image.lz4 解压后与修补 Image 不一致")
 
-            os.replace(lz4_output, lz4_image)
-            lz4_verify.unlink()
-            logger.info("已基于 KPM Image 重新生成并验证 Image.lz4")
+        os.replace(lz4_output, lz4_image)
+        lz4_verify.unlink()
+        logger.info("已基于 KPM Image 重新生成并验证 Image.lz4")
+
+        self._write_kpm_manifest(image_dir, original_digest, patched_digest, patcher_output)
+        self.kpm_was_patched = True
 
     def prepare_boot_images(self) -> list:
         logger.info("=== 准备启动镜像 ===")
@@ -859,6 +1030,19 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         if (bootimgs_dir / "Image").exists():
             self._run_cmd("gzip -n -k -f -9 Image", check=False)
 
+        # KPM label is appended to artifact names so KPM and non-KPM artifacts
+        # can never be confused, and so reviewers can immediately see whether
+        # a given image carries the post-link binary patch.
+        target = (self.config.android_version, self.config.kernel_version)
+        if self.kpm_was_patched:
+            if (target in KPM_BLOCKED_TARGETS and self.config.kpm_experimental_override) \
+                    or target in KPM_EXPERIMENTAL_TARGETS:
+                kpm_label = "-EXPERIMENTAL-KPM"
+            else:
+                kpm_label = "-kpm"
+        else:
+            kpm_label = "-nokpm"
+
         for kernel_file, output_file in [("Image", "boot.img"), ("Image.gz", "boot-gz.img"), ("Image.lz4", "boot-lz4.img")]:
             kernel_path = bootimgs_dir / kernel_file
             if not kernel_path.exists():
@@ -889,8 +1073,17 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
             if (bootimgs_dir / output_file).stat().st_size != 64 * 1024 * 1024:
                 raise RuntimeError(f"{output_file} 未生成预期的 64 MiB AVB 镜像")
 
-            dest = self.work_dir / f"{self.config.android_version}-{self.config.kernel_version}.{self.config.sub_level}-{self.config.os_patch_level}-{output_file}"
-            shutil.copy2(bootimgs_dir / output_file, dest)
+            # Embed KPM label in the artifact filename.
+            base, ext = output_file.rsplit(".", 1)
+            labeled_output = f"{base}{kpm_label}.{ext}"
+            labeled_path = bootimgs_dir / labeled_output
+            shutil.copy2(bootimgs_dir / output_file, labeled_path)
+
+            dest = self.work_dir / (
+                f"{self.config.android_version}-{self.config.kernel_version}"
+                f".{self.config.sub_level}-{self.config.os_patch_level}-{labeled_output}"
+            )
+            shutil.copy2(labeled_path, dest)
             artifacts.append(str(dest))
 
     def create_anykernel_zips(self) -> list:
@@ -904,7 +1097,14 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
             image_path = self.work_dir / image_file
             if not image_path.exists():
                 continue
-            zip_name = f"{self.config.android_version}-{self.config.kernel_version}.{self.config.sub_level}-{self.config.os_patch_level}-AnyKernel3{suffix}.zip"
+            target = (self.config.android_version, self.config.kernel_version)
+            kpm_label = "-EXPERIMENTAL-KPM" if (
+                self.kpm_was_patched and (
+                    (target in KPM_BLOCKED_TARGETS and self.config.kpm_experimental_override)
+                    or target in KPM_EXPERIMENTAL_TARGETS
+                )
+            ) else ("-kpm" if self.kpm_was_patched else "-nokpm")
+            zip_name = f"{self.config.android_version}-{self.config.kernel_version}.{self.config.sub_level}-{self.config.os_patch_level}-AnyKernel3{suffix}{kpm_label}.zip"
             self._run_cmd(f"cp {image_path} {ak3_dir}/", check=False)
             self._chdir(ak3_dir)
             self._run_cmd(f"zip -r ../{zip_name} ./*", check=False)
@@ -941,6 +1141,14 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
 
             self.patch_kpm_image()
             artifacts = []
+            # Include KPM manifest if it was written
+            if self.config.android_version in ["android12", "android13"]:
+                _manifest_dir = self.work_dir / f"out/{self.config.android_version}-{self.config.kernel_version}/dist"
+            else:
+                _manifest_dir = self.work_dir / "bazel-bin/common/kernel_aarch64"
+            _manifest = _manifest_dir / "kpm_build_manifest.json"
+            if _manifest.exists():
+                artifacts.append(str(_manifest))
             artifacts.extend(self.prepare_boot_images())
             artifacts.extend(self.create_anykernel_zips())
 
