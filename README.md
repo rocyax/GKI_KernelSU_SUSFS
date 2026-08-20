@@ -106,6 +106,8 @@ python build.py --list-matrix
 
 所有可发布文件只会出现在构建产物的 `final-artifacts` 集合中，并带有 `-nokpm` 标记、构建 manifest 和 SHA-256 清单。
 
+Android 13 及更高版本的 `boot*.img` 必须直接来自 AOSP build/Kleaf 的 dist 输出；构建器会解包并验证其中的 kernel payload 与同次构建的 `Image*` 完全一致，然后原样复制并添加 `-nokpm` 文件名标记。构建器不会手工重建这些 boot 镜像，以免改变 GKI 规定的分区大小或丢失 AVB security-patch 属性。
+
 1. **AnyKernel3-nokpm.zip** - 下载即用！
    - 使用刷入软件，例如 [HorizonKernelFlasher](https://github.com/libxzr/HorizonKernelFlasher/releases) 进行刷写内核
 

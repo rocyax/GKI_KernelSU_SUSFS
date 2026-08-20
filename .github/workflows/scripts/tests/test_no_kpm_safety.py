@@ -118,37 +118,62 @@ class TestNoKpmVerification(unittest.TestCase):
 
 
 class TestBootArtifactNaming(unittest.TestCase):
-    def test_only_labeled_images_are_returned(self):
+    def make_builder(self, root):
         from kernel_builder import KernelBuilder
 
+        builder = KernelBuilder.__new__(KernelBuilder)
+        builder.config = make_config()
+        builder.work_dir = Path(root) / "work"
+        builder.work_dir.mkdir()
+        return builder
+
+    def test_aosp_boot_image_is_preserved_and_labeled(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            builder = KernelBuilder.__new__(KernelBuilder)
-            builder.config = make_config()
-            builder.work_dir = root / "work"
-            builder.work_dir.mkdir()
-            builder.env = {}
-            bootimgs = builder.work_dir / "bootimgs"
-            bootimgs.mkdir()
-            (bootimgs / "Image.lz4").write_bytes(b"kernel")
+            builder = self.make_builder(tmp)
+            image_source = Path(tmp) / "aosp-dist"
+            image_source.mkdir()
+            (image_source / "Image.lz4").write_bytes(b"compressed-kernel")
+            (image_source / "boot-lz4.img").write_bytes(b"aosp-avb-boot-image")
+            verified = []
+            builder._verify_boot_image_kernel = (
+                lambda boot, kernel: verified.append((boot.name, kernel.name))
+            )
 
-            def fake_run(command, **_kwargs):
-                result = MagicMock(returncode=0, stdout="", stderr="")
-                if "--output" in command:
-                    tokens = shlex.split(command)
-                    output = bootimgs / tokens[tokens.index("--output") + 1]
-                    with output.open("wb") as stream:
-                        stream.truncate(64 * 1024 * 1024)
-                return result
-
-            builder._run_cmd = fake_run
-            builder._chdir = lambda _path: None
             artifacts = []
-            builder._create_boot_image_variants(bootimgs, artifacts)
+            builder._stage_aosp_boot_images(image_source, artifacts)
             names = [Path(item).name for item in artifacts]
             self.assertEqual(len(names), 1)
             self.assertIn("boot-lz4-nokpm.img", names[0])
             self.assertNotIn("boot-lz4.img", names)
+            self.assertEqual(verified, [("boot-lz4.img", "Image.lz4")])
+            self.assertEqual(Path(artifacts[0]).read_bytes(), b"aosp-avb-boot-image")
+
+    def test_missing_aosp_lz4_boot_image_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            builder = self.make_builder(tmp)
+            image_source = Path(tmp) / "aosp-dist"
+            image_source.mkdir()
+            (image_source / "Image.lz4").write_bytes(b"compressed-kernel")
+            with self.assertRaisesRegex(RuntimeError, "拒绝用 mkbootimg"):
+                builder._stage_aosp_boot_images(image_source, [])
+
+    def test_boot_payload_mismatch_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            builder = self.make_builder(tmp)
+            boot_image = Path(tmp) / "boot-lz4.img"
+            kernel_image = Path(tmp) / "Image.lz4"
+            boot_image.write_bytes(b"boot")
+            kernel_image.write_bytes(b"expected-kernel")
+
+            def fake_run(command, **_kwargs):
+                out_arg = next(arg for arg in shlex.split(command) if arg.startswith("--out="))
+                unpack_dir = Path(out_arg.split("=", 1)[1])
+                (unpack_dir / "kernel").write_bytes(b"different-kernel")
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            builder._run_cmd = fake_run
+            with self.assertRaisesRegex(RuntimeError, "不一致"):
+                builder._verify_boot_image_kernel(boot_image, kernel_image)
 
 
 class TestLz4PairVerification(unittest.TestCase):
@@ -247,8 +272,12 @@ class TestFinalArtifactStaging(unittest.TestCase):
 
             manifest_path = next(Path(item) for item in staged if item.endswith(".json"))
             manifest = json.loads(manifest_path.read_text())
+            self.assertEqual(manifest["manifest_version"], 2)
             self.assertEqual(manifest["build_flavor"], BUILD_FLAVOR)
             self.assertFalse(manifest["no_kpm_invariant"]["config_kpm_enabled"])
+            self.assertFalse(
+                manifest["boot_image_policy"]["android13_plus"]["manual_repacking_allowed"]
+            )
             self.assertIn(wanted.name, manifest["artifacts"])
             self.assertEqual(
                 manifest["artifacts"][wanted.name]["sha256"],

@@ -870,7 +870,7 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         )
         manifest_path = self.final_artifacts_dir / f"{prefix}-build-manifest.json"
         manifest = {
-            "manifest_version": 1,
+            "manifest_version": 2,
             "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "build_flavor": BUILD_FLAVOR,
             "configuration": self.config.to_dict(),
@@ -878,6 +878,13 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
                 "config_kpm_enabled": False,
                 "post_link_patcher_present": False,
                 "checked_config_files": checked_configs,
+            },
+            "boot_image_policy": {
+                "android13_plus": {
+                    "source": "AOSP build/Kleaf dist output",
+                    "manual_repacking_allowed": False,
+                    "kernel_payload_sha256_verified": True,
+                },
             },
             "source_provenance": self._collect_source_provenance(),
             "artifacts": artifact_metadata,
@@ -947,7 +954,7 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         if self.config.android_version == "android12":
             self._prepare_android12_boot_images(bootimgs_dir, artifacts)
         else:
-            self._prepare_boot_images_generic(bootimgs_dir, artifacts)
+            self._stage_aosp_boot_images(image_source, artifacts)
         return artifacts
 
     def _prepare_android12_boot_images(self, bootimgs_dir: Path, artifacts: list):
@@ -962,9 +969,72 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
             self._run_cmd(f"$UNPACK_BOOTIMG --boot_img={boot_img_path}", check=False)
         self._create_boot_image_variants(bootimgs_dir, artifacts, has_ramdisk=True)
 
-    def _prepare_boot_images_generic(self, bootimgs_dir: Path, artifacts: list):
-        self._chdir(bootimgs_dir)
-        self._create_boot_image_variants(bootimgs_dir, artifacts, has_ramdisk=False)
+    def _verify_boot_image_kernel(self, boot_image: Path, kernel_image: Path):
+        """Verify that an AOSP-produced boot image contains this build's kernel."""
+        verify_dir = self.work_dir / f".verify-{boot_image.stem}"
+        if verify_dir.exists():
+            shutil.rmtree(verify_dir)
+        verify_dir.mkdir(parents=True)
+
+        result = self._run_cmd(
+            f"$UNPACK_BOOTIMG --boot_img={shlex.quote(str(boot_image))} "
+            f"--out={shlex.quote(str(verify_dir))}",
+            check=False,
+        )
+        try:
+            unpacked_kernel = verify_dir / "kernel"
+            if result.returncode != 0 or not unpacked_kernel.is_file():
+                raise RuntimeError(f"无法解包验证 AOSP 启动镜像: {boot_image}")
+            if self._sha256_file(unpacked_kernel) != self._sha256_file(kernel_image):
+                raise RuntimeError(
+                    f"AOSP 启动镜像中的 kernel 与同次构建产物不一致: {boot_image.name}"
+                )
+        finally:
+            shutil.rmtree(verify_dir, ignore_errors=True)
+
+        logger.info("AOSP 启动镜像 payload 校验通过: %s", boot_image.name)
+
+    def _stage_aosp_boot_images(self, image_source: Path, artifacts: list):
+        """Publish Kleaf/build dist boot images without rebuilding their AVB metadata."""
+        mappings = [
+            ("boot.img", "Image"),
+            ("boot-gz.img", "Image.gz"),
+            ("boot-lz4.img", "Image.lz4"),
+        ]
+        staged_names = set()
+
+        for boot_name, kernel_name in mappings:
+            boot_image = image_source / boot_name
+            kernel_image = image_source / kernel_name
+            if not boot_image.exists():
+                continue
+            if not kernel_image.exists():
+                raise RuntimeError(
+                    f"存在 AOSP {boot_name} 但缺少对应的 {kernel_name}: {image_source}"
+                )
+
+            self._verify_boot_image_kernel(boot_image, kernel_image)
+            base, ext = boot_name.rsplit(".", 1)
+            labeled_output = f"{base}-nokpm.{ext}"
+            dest = self.work_dir / (
+                f"{self.config.android_version}-{self.config.kernel_version}"
+                f".{self.config.sub_level}-{self.config.os_patch_level}-{labeled_output}"
+            )
+            shutil.copy2(boot_image, dest)
+            artifacts.append(str(dest))
+            staged_names.add(boot_name)
+
+        if (image_source / "Image.lz4").exists() and "boot-lz4.img" not in staged_names:
+            raise RuntimeError(
+                "AOSP 构建未产生 boot-lz4.img；拒绝用 mkbootimg 手工重建，"
+                "以免丢失 GKI 专用分区大小或 AVB security-patch 属性"
+            )
+        if not staged_names:
+            raise RuntimeError(
+                f"AOSP 构建输出中没有可发布的 boot 镜像: {image_source}"
+            )
+
+        logger.info("仅发布 AOSP 构建系统原生 boot 镜像: %s", sorted(staged_names))
 
     def _create_boot_image_variants(self, bootimgs_dir: Path, artifacts: list, has_ramdisk: bool = False):
         self._chdir(bootimgs_dir)
