@@ -11,7 +11,8 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from config import BUILD_FLAVOR, BuildConfig
+from config import (BUILD_FLAVOR, BuildConfig, DEFAULT_KERNELSU_COMMIT,
+                    DEFAULT_SUSFS_COMMIT)
 
 
 def make_config(**overrides):
@@ -52,6 +53,136 @@ class TestNoKpmPublicSurface(unittest.TestCase):
         source = (Path(__file__).parent.parent / "config.py").read_text()
         self.assertNotIn("KPM_PATCH_COMMIT", source)
         self.assertNotIn("KPM_BLOCKED_TARGETS", source)
+
+    def test_compatible_sukisu_and_susfs_sources_are_pinned_by_default(self):
+        cfg = make_config()
+        self.assertEqual(cfg.kernelsu_commit, DEFAULT_KERNELSU_COMMIT)
+        self.assertEqual(cfg.susfs_commit, DEFAULT_SUSFS_COMMIT)
+
+        import build
+
+        with patch.object(sys, "argv", ["build.py"]):
+            args = build.parse_args()
+        self.assertEqual(args.ksu_commit, DEFAULT_KERNELSU_COMMIT)
+        self.assertEqual(args.susfs_commit, DEFAULT_SUSFS_COMMIT)
+
+
+class TestAndroid1461SucompatBoundary(unittest.TestCase):
+    OLD_HEADER = """int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *__unused_flags);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) && defined(CONFIG_KSU_SUSFS)
+int ksu_handle_stat(int *dfd, struct filename **filename, int *flags);
+#else
+int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
+#endif // #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) && defined(CONFIG_KSU_SUSFS)
+"""
+    OLD_IMPLEMENTATION = """int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode,
+             int *__unused_flags)
+{
+    char path[sizeof(su_path) + 1] = {0};
+
+    strncpy_from_user(path, *filename_user, sizeof(path));
+
+    if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
+        if (current_chrooted())
+        {
+            pr_err("ksu_handle_faccessat: su found but NOT allowed! Because current process is running in chrooted environment\\n");
+            return 0;
+        }
+        pr_info("ksu_handle_faccessat: su->sh!\\n");
+        *filename_user = sh_user_path();
+    }
+
+    return 0;
+}
+"""
+
+    def test_adapts_sukisu_faccessat_to_struct_filename_and_is_idempotent(self):
+        from kernel_builder import KernelBuilder
+
+        content, header, adapted = KernelBuilder._adapt_sukisu_faccessat_for_android14_61(
+            self.OLD_IMPLEMENTATION, self.OLD_HEADER
+        )
+        self.assertTrue(adapted)
+        self.assertIn("struct filename **filename", header)
+        self.assertIn("IS_ERR(*filename)", content)
+        self.assertIn("memcpy((void *)((*filename)->name), sh_path", content)
+        self.assertIn("#else\n" + self.OLD_IMPLEMENTATION, content)
+
+        same_content, same_header, adapted = (
+            KernelBuilder._adapt_sukisu_faccessat_for_android14_61(content, header)
+        )
+        self.assertFalse(adapted)
+        self.assertEqual(same_content, content)
+        self.assertEqual(same_header, header)
+
+    def test_unknown_sukisu_layout_fails_closed(self):
+        from kernel_builder import KernelBuilder
+
+        with self.assertRaisesRegex(RuntimeError, "拒绝"):
+            KernelBuilder._adapt_sukisu_faccessat_for_android14_61(
+                "unexpected sucompat.c", "unexpected sucompat.h"
+            )
+
+    def test_adapts_all_susfs_bool_feature_callers(self):
+        from kernel_builder import KernelBuilder
+
+        old_pair = (
+            "+extern struct static_key_true ksu_su_compat_enabled;\n"
+            "+\tif (static_branch_likely(&ksu_su_compat_enabled)) {\n"
+        )
+        content, adapted = KernelBuilder._adapt_susfs_patch_for_sukisu_bool_feature(
+            old_pair * 3
+        )
+        self.assertTrue(adapted)
+        self.assertEqual(content.count("+extern bool ksu_su_compat_enabled;"), 3)
+        self.assertEqual(content.count("+\tif (likely(ksu_su_compat_enabled)) {"), 3)
+        self.assertNotIn("static_branch_likely(&ksu_su_compat_enabled)", content)
+
+    def test_partial_susfs_feature_conversion_fails_closed(self):
+        from kernel_builder import KernelBuilder
+
+        with self.assertRaisesRegex(RuntimeError, "拒绝"):
+            KernelBuilder._adapt_susfs_patch_for_sukisu_bool_feature(
+                "+extern struct static_key_true ksu_su_compat_enabled;\n"
+            )
+
+    def test_boundary_verifier_accepts_matching_callers_and_rejects_static_key_drift(self):
+        from kernel_builder import KernelBuilder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            builder = KernelBuilder.__new__(KernelBuilder)
+            builder.config = make_config()
+            builder.work_dir = Path(tmp) / "work"
+            feature_dir = builder.work_dir / "KernelSU/kernel/feature"
+            common_dir = builder.work_dir / "common/fs"
+            feature_dir.mkdir(parents=True)
+            common_dir.mkdir(parents=True)
+
+            content, header, _ = KernelBuilder._adapt_sukisu_faccessat_for_android14_61(
+                self.OLD_IMPLEMENTATION, self.OLD_HEADER
+            )
+            (feature_dir / "sucompat.c").write_text(content)
+            (feature_dir / "sucompat.h").write_text(header)
+
+            caller = (
+                "extern bool ksu_su_compat_enabled;\n"
+                "if (likely(ksu_su_compat_enabled)) { }\n"
+            )
+            for name in ["exec.c", "stat.c"]:
+                (common_dir / name).write_text(caller)
+            (common_dir / "open.c").write_text(
+                caller
+                + "int ksu_handle_faccessat(int *dfd, struct filename **filename, "
+                "int *mode, int *__unused_flags);\n"
+            )
+
+            builder.verify_android14_61_sucompat_boundary()
+            (common_dir / "open.c").write_text(
+                (common_dir / "open.c").read_text()
+                + "if (static_branch_likely(&ksu_su_compat_enabled)) { }\n"
+            )
+            with self.assertRaisesRegex(RuntimeError, "static key"):
+                builder.verify_android14_61_sucompat_boundary()
 
 
 class TestForceDisableKpm(unittest.TestCase):
@@ -307,6 +438,9 @@ class TestFinalArtifactStaging(unittest.TestCase):
             self.assertFalse(manifest["no_kpm_invariant"]["config_kpm_enabled"])
             self.assertFalse(
                 manifest["boot_image_policy"]["android13_plus"]["manual_repacking_allowed"]
+            )
+            self.assertTrue(
+                manifest["sucompat_boundary"]["android14_6_1_struct_filename_abi_verified"]
             )
             self.assertIn(wanted.name, manifest["artifacts"])
             self.assertEqual(

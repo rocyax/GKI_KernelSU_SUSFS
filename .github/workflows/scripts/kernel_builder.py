@@ -205,16 +205,176 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         suffix = f"{next_marker}{after}" if next_marker else ""
         return f"{before}{marker}{namespace_patch}{suffix}", True
 
+    @staticmethod
+    def _adapt_sukisu_faccessat_for_android14_61(
+        sucompat_content: str, sucompat_header: str
+    ) -> tuple[str, str, bool]:
+        """Match SukiSU's faccessat ABI to the Android 14/6.1 SUSFS caller."""
+        old_header = """int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *__unused_flags);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) && defined(CONFIG_KSU_SUSFS)
+int ksu_handle_stat(int *dfd, struct filename **filename, int *flags);
+#else
+int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
+#endif // #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) && defined(CONFIG_KSU_SUSFS)
+"""
+        new_header = """#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) && defined(CONFIG_KSU_SUSFS)
+int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode, int *__unused_flags);
+int ksu_handle_stat(int *dfd, struct filename **filename, int *flags);
+#else
+int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *__unused_flags);
+int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
+#endif // #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) && defined(CONFIG_KSU_SUSFS)
+"""
+        old_implementation = """int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode,
+             int *__unused_flags)
+{
+    char path[sizeof(su_path) + 1] = {0};
+
+    strncpy_from_user(path, *filename_user, sizeof(path));
+
+    if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
+        if (current_chrooted())
+        {
+            pr_err("ksu_handle_faccessat: su found but NOT allowed! Because current process is running in chrooted environment\\n");
+            return 0;
+        }
+        pr_info("ksu_handle_faccessat: su->sh!\\n");
+        *filename_user = sh_user_path();
+    }
+
+    return 0;
+}
+"""
+        new_implementation = """#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode,
+             int *__unused_flags)
+{
+    if (unlikely(!filename || IS_ERR(*filename) || (*filename)->name == NULL))
+        return 0;
+
+    if (likely(memcmp((*filename)->name, su_path, sizeof(su_path))))
+        return 0;
+
+    if (current_chrooted())
+    {
+        pr_err("ksu_handle_faccessat: su found but NOT allowed! Because current process is running in chrooted environment\\n");
+        return 0;
+    }
+    pr_info("ksu_handle_faccessat: su->sh!\\n");
+    memcpy((void *)((*filename)->name), sh_path, sizeof(sh_path));
+    return 0;
+}
+#else
+""" + old_implementation + """#endif // #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+"""
+
+        already_fixed = new_header in sucompat_header and new_implementation in sucompat_content
+        if already_fixed:
+            return sucompat_content, sucompat_header, False
+
+        if sucompat_header.count(old_header) != 1 or sucompat_content.count(old_implementation) != 1:
+            raise RuntimeError(
+                "SukiSU faccessat 源码与已验证的 Android 14/6.1 兼容补丁不匹配；"
+                "拒绝对未知接口进行猜测性修改"
+            )
+
+        return (
+            sucompat_content.replace(old_implementation, new_implementation, 1),
+            sucompat_header.replace(old_header, new_header, 1),
+            True,
+        )
+
+    @staticmethod
+    def _adapt_susfs_patch_for_sukisu_bool_feature(patch_content: str) -> tuple[str, bool]:
+        """Keep SUSFS callers consistent with SukiSU's bool feature switch."""
+        old_declaration = "+extern struct static_key_true ksu_su_compat_enabled;"
+        new_declaration = "+extern bool ksu_su_compat_enabled;"
+        old_guard = "+\tif (static_branch_likely(&ksu_su_compat_enabled)) {"
+        new_guard = "+\tif (likely(ksu_su_compat_enabled)) {"
+
+        old_counts = (patch_content.count(old_declaration), patch_content.count(old_guard))
+        new_counts = (patch_content.count(new_declaration), patch_content.count(new_guard))
+        if old_counts == (0, 0) and new_counts == (3, 3):
+            return patch_content, False
+        if old_counts != (3, 3):
+            raise RuntimeError(
+                "SUSFS 的 ksu_su_compat_enabled 调用边界与已验证版本不匹配；"
+                "拒绝继续构建可能存在跨文件类型漂移的内核"
+            )
+
+        return (
+            patch_content.replace(old_declaration, new_declaration)
+            .replace(old_guard, new_guard),
+            True,
+        )
+
+    def apply_android14_61_sucompat_fix(self):
+        if (self.config.android_version, self.config.kernel_version) != ("android14", "6.1"):
+            return
+
+        feature_dir = self.work_dir / "KernelSU/kernel/feature"
+        sucompat_file = feature_dir / "sucompat.c"
+        sucompat_header_file = feature_dir / "sucompat.h"
+        if not sucompat_file.is_file() or not sucompat_header_file.is_file():
+            raise RuntimeError("找不到 SukiSU sucompat 源文件，无法修复 Android 14/6.1 调用边界")
+
+        content, header, adapted = self._adapt_sukisu_faccessat_for_android14_61(
+            sucompat_file.read_text(), sucompat_header_file.read_text()
+        )
+        if adapted:
+            sucompat_file.write_text(content)
+            sucompat_header_file.write_text(header)
+            logger.info("已修复 SukiSU faccessat 的 Android 14/6.1 struct filename 调用边界")
+
+    def verify_android14_61_sucompat_boundary(self):
+        if (self.config.android_version, self.config.kernel_version) != ("android14", "6.1"):
+            return
+
+        feature_dir = self.work_dir / "KernelSU/kernel/feature"
+        sucompat_content = (feature_dir / "sucompat.c").read_text(errors="replace")
+        sucompat_header = (feature_dir / "sucompat.h").read_text(errors="replace")
+        kernel_signature = (
+            "int ksu_handle_faccessat(int *dfd, struct filename **filename, "
+            "int *mode, int *__unused_flags);"
+        )
+        if kernel_signature not in sucompat_header or not re.search(
+            r"int\s+ksu_handle_faccessat\s*\(int \*dfd,\s*struct filename \*\*filename,",
+            sucompat_content,
+        ):
+            raise RuntimeError("SukiSU faccessat 仍未使用 struct filename **，拒绝继续构建")
+
+        for relative_path in ["fs/exec.c", "fs/open.c", "fs/stat.c"]:
+            source_path = self.work_dir / "common" / relative_path
+            source = source_path.read_text(errors="replace")
+            if "extern bool ksu_su_compat_enabled;" not in source:
+                raise RuntimeError(f"{relative_path} 未声明 SukiSU bool 兼容开关")
+            if "likely(ksu_su_compat_enabled)" not in source:
+                raise RuntimeError(f"{relative_path} 未使用 SukiSU bool 兼容开关")
+            if "static_branch_likely(&ksu_su_compat_enabled)" in source:
+                raise RuntimeError(f"{relative_path} 仍把 bool 当作 static key 使用")
+
+        open_source = (self.work_dir / "common/fs/open.c").read_text(errors="replace")
+        if kernel_signature not in open_source:
+            raise RuntimeError("fs/open.c 与 SukiSU faccessat 原型不一致")
+
+        logger.info("Android 14/6.1 SukiSU/SUSFS sucompat 调用边界验证通过")
+
     def _apply_susfs_commit(self):
         if not self.config.susfs_commit or not self.susfs_dir.exists():
             return
         self._chdir(self.susfs_dir)
         if self.config.susfs_commit.startswith("HEAD~"):
             self._run_cmd("git fetch origin", check=False)
-            self._run_cmd(f"git reset --hard {self.config.susfs_commit}", check=False)
+            result = self._run_cmd(f"git reset --hard {self.config.susfs_commit}", check=False)
         else:
             self._run_cmd("git fetch origin", check=False)
-            self._run_cmd(f"git checkout {self.config.susfs_commit}", check=False)
+            result = self._run_cmd(f"git checkout {self.config.susfs_commit}", check=False)
+        if result.returncode != 0:
+            raise RuntimeError(f"无法检出指定的 SUSFS 版本: {self.config.susfs_commit}")
+        if re.fullmatch(r"[0-9a-fA-F]{40}", self.config.susfs_commit):
+            head = self._run_cmd("git rev-parse HEAD", capture_output=True, check=False)
+            if head.returncode != 0 or head.stdout.strip().lower() != self.config.susfs_commit.lower():
+                raise RuntimeError("SUSFS HEAD 与锁定 commit 不一致")
         self._chdir(self.workspace)
 
     def clone_repositories(self):
@@ -331,7 +491,18 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
             ksu_dir = self.work_dir / "KernelSU"
             if ksu_dir.exists():
                 self._chdir(ksu_dir)
-                self._run_cmd(f"git checkout {self.config.kernelsu_commit}", check=False)
+                result = self._run_cmd(f"git checkout {self.config.kernelsu_commit}", check=False)
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        f"无法检出指定的 SukiSU 版本: {self.config.kernelsu_commit}"
+                    )
+                head = self._run_cmd("git rev-parse HEAD", capture_output=True, check=False)
+                if (
+                    re.fullmatch(r"[0-9a-fA-F]{40}", self.config.kernelsu_commit)
+                    and (head.returncode != 0
+                         or head.stdout.strip().lower() != self.config.kernelsu_commit.lower())
+                ):
+                    raise RuntimeError("SukiSU HEAD 与锁定 commit 不一致")
                 self._chdir(self.work_dir)
 
     def add_bbg(self):
@@ -426,6 +597,14 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         if adapted:
             logger.info("已刷新 SUSFS namespace.c 补丁上下文以兼容 Android trace hook")
             patch_file.write_text(patch_content)
+
+        if (self.config.android_version, self.config.kernel_version) == ("android14", "6.1"):
+            patch_content, adapted = self._adapt_susfs_patch_for_sukisu_bool_feature(
+                patch_file.read_text()
+            )
+            if adapted:
+                logger.info("已对齐 SUSFS 与 SukiSU 的 bool sucompat 功能开关")
+                patch_file.write_text(patch_content)
 
         self._apply_patch_strict(patch_file, common_dir, "SUSFS")
         self._chdir(self.work_dir)
@@ -888,6 +1067,13 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
                 "post_link_patcher_present": False,
                 "checked_config_files": checked_configs,
             },
+            "sucompat_boundary": {
+                "android14_6_1_struct_filename_abi_verified": (
+                    (self.config.android_version, self.config.kernel_version)
+                    == ("android14", "6.1")
+                ),
+                "sukisu_feature_switch_type": "bool",
+            },
             "boot_image_policy": {
                 "android13_plus": {
                     "source": "AOSP build/Kleaf dist output",
@@ -1229,9 +1415,11 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
             self.init_and_sync_kernel()
             self.add_kernel_supatch()
             self.add_kernelsu()
+            self.apply_android14_61_sucompat_fix()
             self.add_bbg()
             self.apply_susfs_patches()
             self.apply_sukisu_patches()
+            self.verify_android14_61_sucompat_boundary()
             self.apply_zram_patches()
             self.apply_task_mmu_fixes()
             self.configure_kernel()

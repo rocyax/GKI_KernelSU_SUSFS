@@ -64,6 +64,9 @@ ANDROID_KERNEL_MAP = {
 }
 
 # 仓库配置
+DEFAULT_KERNELSU_COMMIT = "5a2bb7e5813002ccaabe02fa864cfb2dde6b5109"
+DEFAULT_SUSFS_COMMIT = "d4b140113da247853335ea99ae4ef04bb31b5d5e"
+
 KSU_REPO_CONFIG = {"repo_url": "https://github.com/SukiSU-Ultra/SukiSU-Ultra.git",
                     "branch": "main",
                     "setup_script": "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh"}
@@ -103,8 +106,8 @@ class BuildConfig:
     sub_level: str
     os_patch_level: str
     kernelsu_version: str = "Stable(标准)"
-    kernelsu_commit: Optional[str] = None
-    susfs_commit: Optional[str] = None
+    kernelsu_commit: Optional[str] = DEFAULT_KERNELSU_COMMIT
+    susfs_commit: Optional[str] = DEFAULT_SUSFS_COMMIT
     use_zram: bool = False
     use_bbg: bool = False
     support_op8e: bool = False

@@ -9,7 +9,8 @@ from datetime import datetime
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from config import BuildConfig, AndroidVersion, KernelVersion, ANDROID_KERNEL_MAP, KSUVersion
+from config import (BuildConfig, AndroidVersion, KernelVersion, ANDROID_KERNEL_MAP,
+                    KSUVersion, DEFAULT_KERNELSU_COMMIT, DEFAULT_SUSFS_COMMIT)
 from kernel_builder import KernelBuilder, BuildResult
 
 logging.basicConfig(
@@ -60,8 +61,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sub-level", "-s")
     parser.add_argument("--os-patch")
     parser.add_argument("--ksu-version", choices=[v.value for v in KSUVersion], default=KSUVersion.STABLE.value)
-    parser.add_argument("--ksu-commit", default=None)
-    parser.add_argument("--susfs-commit", default=None)
+    parser.add_argument("--ksu-commit", default=DEFAULT_KERNELSU_COMMIT)
+    parser.add_argument("--susfs-commit", default=DEFAULT_SUSFS_COMMIT)
     parser.add_argument("--zram", action="store_true")
     parser.add_argument("--bbg", action="store_true")
     parser.add_argument("--op8e", action="store_true")

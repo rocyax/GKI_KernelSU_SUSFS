@@ -51,12 +51,12 @@ on:
           - Dev(开发)
         default: Stable(标准)
       kernelsu_commit:
-        description: '指定 KernelSU commit hash (可选)'
+        description: '覆盖已验证的 SukiSU commit（留空使用兼容性锁定版本）'
         required: false
         type: string
         default: ''
       susfs_commit:
-        description: '指定 SUSFS commit hash'
+        description: '覆盖已验证的 SUSFS commit（留空使用兼容性锁定版本）'
         required: false
         type: string
         default: ''
