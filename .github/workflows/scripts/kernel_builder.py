@@ -746,7 +746,16 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
                 result = self._run_cmd("LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh CC=\"/usr/bin/ccache clang\"", check=False)
             else:
                 logger.info("使用 Bazel 构建方式...")
-                result = self._run_cmd("tools/bazel build --disk_cache=/home/runner/.cache/bazel --config=fast --lto=thin //common:kernel_aarch64_dist", check=False)
+                # For Android 13+, explicitly build both the kernel and GKI artifacts
+                # kernel_aarch64_dist depends on kernel_aarch64_gki_artifacts, so building
+                # the dist target should build artifacts too, but we make it explicit here
+                # to ensure boot images are generated.
+                targets = "//common:kernel_aarch64_dist //common:kernel_aarch64_gki_artifacts"
+                result = self._run_cmd(
+                    f"tools/bazel build --disk_cache=/home/runner/.cache/bazel "
+                    f"--config=fast --lto=thin {targets}",
+                    check=False
+                )
 
             if result.returncode == 0:
                 logger.info("=== 内核编译成功 ===")
@@ -904,6 +913,99 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         logger.info("最终 no-KPM 产物目录: %s", self.final_artifacts_dir)
         return [str(path) for path in staged]
 
+    def _locate_kleaf_boot_images(self, kernel_source: Path) -> Path:
+        """
+        Locate Kleaf-generated boot images for Android 13+.
+
+        Kleaf's define_common_kernels creates a gki_artifacts rule that outputs boot images.
+        For android14-6.1, these appear at:
+          bazel-bin/common/kernel_aarch64_gki_artifacts/boot.img
+          bazel-bin/common/kernel_aarch64_gki_artifacts/boot-lz4.img
+          bazel-bin/common/kernel_aarch64_gki_artifacts/boot-gz.img
+
+        The kernel_aarch64_dist target is a copy_to_dist_dir executable that requires
+        'bazel run //common:kernel_aarch64_dist -- --dist_dir=<path>' to materialize
+        artifacts. A plain 'bazel build' of that target does NOT populate the dist directory.
+
+        This method tries multiple discovery strategies and fails with diagnostic information.
+        """
+        candidates = [
+            # Primary: Direct gki_artifacts output (Kleaf rule-defined location)
+            self.work_dir / "bazel-bin/common/kernel_aarch64_gki_artifacts",
+            # Secondary: Executed dist directory (only exists if 'bazel run' was used)
+            self.work_dir / "out/kernel_aarch64/dist",
+            # Tertiary: Dist target marker (not expected to contain boot images)
+            self.work_dir / "bazel-bin/common/kernel_aarch64_dist",
+        ]
+
+        logger.info("Kleaf 启动镜像定位诊断:")
+        logger.info("  内核镜像源: %s (存在: %s)", kernel_source, kernel_source.exists())
+
+        found_boot_images = []
+        for candidate in candidates:
+            exists = candidate.exists()
+            logger.info("  候选路径: %s", candidate.relative_to(self.work_dir))
+            logger.info("    存在: %s", "是" if exists else "否")
+
+            if exists and candidate.is_dir():
+                contents = list(candidate.iterdir())
+                boot_imgs = [f.name for f in contents if f.name.startswith("boot") and f.suffix == ".img"]
+                logger.info("    包含 %d 个文件, %d 个 boot*.img", len(contents), len(boot_imgs))
+                if boot_imgs:
+                    logger.info("    发现启动镜像: %s", ", ".join(boot_imgs))
+                    for img_name in boot_imgs:
+                        img_path = candidate / img_name
+                        found_boot_images.append({
+                            "path": img_path,
+                            "name": img_name,
+                            "size": img_path.stat().st_size,
+                        })
+
+                    # Use the first candidate that contains boot images
+                    logger.info("  ✓ 使用: %s", candidate.relative_to(self.work_dir))
+                    return candidate
+
+        # No boot images found in any candidate location
+        logger.error("=" * 70)
+        logger.error("AOSP/Kleaf 构建未产生可识别的 boot 镜像")
+        logger.error("=" * 70)
+        logger.error("")
+        logger.error("已检查的候选位置:")
+        for candidate in candidates:
+            logger.error("  - %s", candidate.relative_to(self.work_dir))
+        logger.error("")
+        logger.error("可能原因:")
+        logger.error("  1. Bazel 构建命令不完整")
+        logger.error("     当前使用: tools/bazel build //common:kernel_aarch64_dist")
+        logger.error("     可能需要: tools/bazel run //common:kernel_aarch64_dist -- --dist_dir=<path>")
+        logger.error("")
+        logger.error("  2. GKI artifacts 目标未被构建")
+        logger.error("     尝试显式构建: tools/bazel build //common:kernel_aarch64_gki_artifacts")
+        logger.error("")
+        logger.error("  3. Kleaf 规则定义与预期不符")
+        logger.error("     请检查 common/BUILD.bazel 中的 define_common_kernels 配置")
+        logger.error("")
+        logger.error("诊断建议:")
+        logger.error("  运行以下命令生成完整诊断报告:")
+        logger.error("  cd %s && python3 %s %s",
+                    self.work_dir.parent,
+                    Path(__file__).parent / "diagnose_kleaf_outputs.py",
+                    self.work_dir)
+        logger.error("")
+
+        if found_boot_images:
+            logger.error("发现的 boot 镜像 (在非预期位置):")
+            for img in found_boot_images:
+                logger.error("  %s: %s 字节", img["name"], img["size"])
+                logger.error("    -> %s", img["path"])
+            logger.error("")
+            logger.error("如果这些镜像位置正确，请更新 kernel_builder.py 的候选路径列表")
+
+        raise RuntimeError(
+            "AOSP 构建输出中没有可识别的 boot 镜像；"
+            "参考上述诊断信息排查 Kleaf/Bazel 输出语义"
+        )
+
     def verify_lz4_matches_image(self, image_source: Path):
         """Ensure the compressed kernel is derived from the same raw Image."""
         image = image_source / "Image"
@@ -941,10 +1043,7 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
             boot_source = image_source
         else:
             image_source = self.work_dir / "bazel-bin/common/kernel_aarch64"
-            # copy_to_dist_dir for //common:kernel_aarch64_dist writes the
-            # flattened artifacts here; bazel-bin/common/kernel_aarch64_dist
-            # is only the Bazel target output marker.
-            boot_source = self.work_dir / "out/kernel_aarch64/dist"
+            boot_source = self._locate_kleaf_boot_images(image_source)
 
         self.verify_lz4_matches_image(image_source)
 
