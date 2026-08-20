@@ -176,7 +176,7 @@ class TestBootArtifactNaming(unittest.TestCase):
             self.assertEqual(
                 captured,
                 [(
-                    builder.work_dir / "bazel-bin/common/kernel_aarch64_dist",
+                    builder.work_dir / "out/kernel_aarch64/dist",
                     builder.work_dir / "bazel-bin/common/kernel_aarch64",
                 )],
             )

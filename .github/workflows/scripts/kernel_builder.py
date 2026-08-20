@@ -941,7 +941,10 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
             boot_source = image_source
         else:
             image_source = self.work_dir / "bazel-bin/common/kernel_aarch64"
-            boot_source = self.work_dir / "bazel-bin/common/kernel_aarch64_dist"
+            # copy_to_dist_dir for //common:kernel_aarch64_dist writes the
+            # flattened artifacts here; bazel-bin/common/kernel_aarch64_dist
+            # is only the Bazel target output marker.
+            boot_source = self.work_dir / "out/kernel_aarch64/dist"
 
         self.verify_lz4_matches_image(image_source)
 
