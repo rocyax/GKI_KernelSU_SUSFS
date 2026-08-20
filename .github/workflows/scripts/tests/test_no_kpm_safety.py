@@ -130,17 +130,19 @@ class TestBootArtifactNaming(unittest.TestCase):
     def test_aosp_boot_image_is_preserved_and_labeled(self):
         with tempfile.TemporaryDirectory() as tmp:
             builder = self.make_builder(tmp)
-            image_source = Path(tmp) / "aosp-dist"
-            image_source.mkdir()
-            (image_source / "Image.lz4").write_bytes(b"compressed-kernel")
-            (image_source / "boot-lz4.img").write_bytes(b"aosp-avb-boot-image")
+            boot_source = Path(tmp) / "kernel_aarch64_dist"
+            kernel_source = Path(tmp) / "kernel_aarch64"
+            boot_source.mkdir()
+            kernel_source.mkdir()
+            (kernel_source / "Image.lz4").write_bytes(b"compressed-kernel")
+            (boot_source / "boot-lz4.img").write_bytes(b"aosp-avb-boot-image")
             verified = []
             builder._verify_boot_image_kernel = (
                 lambda boot, kernel: verified.append((boot.name, kernel.name))
             )
 
             artifacts = []
-            builder._stage_aosp_boot_images(image_source, artifacts)
+            builder._stage_aosp_boot_images(boot_source, kernel_source, artifacts)
             names = [Path(item).name for item in artifacts]
             self.assertEqual(len(names), 1)
             self.assertIn("boot-lz4-nokpm.img", names[0])
@@ -151,11 +153,33 @@ class TestBootArtifactNaming(unittest.TestCase):
     def test_missing_aosp_lz4_boot_image_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             builder = self.make_builder(tmp)
-            image_source = Path(tmp) / "aosp-dist"
-            image_source.mkdir()
-            (image_source / "Image.lz4").write_bytes(b"compressed-kernel")
+            boot_source = Path(tmp) / "kernel_aarch64_dist"
+            kernel_source = Path(tmp) / "kernel_aarch64"
+            boot_source.mkdir()
+            kernel_source.mkdir()
+            (kernel_source / "Image.lz4").write_bytes(b"compressed-kernel")
             with self.assertRaisesRegex(RuntimeError, "拒绝用 mkbootimg"):
-                builder._stage_aosp_boot_images(image_source, [])
+                builder._stage_aosp_boot_images(boot_source, kernel_source, [])
+
+    def test_android14_reads_boots_from_kleaf_dist_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            builder = self.make_builder(tmp)
+            builder._chdir = lambda _path: None
+            builder._run_cmd = lambda *_args, **_kwargs: MagicMock(returncode=0)
+            builder.verify_lz4_matches_image = lambda _path: None
+            captured = []
+            builder._stage_aosp_boot_images = (
+                lambda boots, kernels, artifacts: captured.append((boots, kernels))
+            )
+
+            builder.prepare_boot_images()
+            self.assertEqual(
+                captured,
+                [(
+                    builder.work_dir / "bazel-bin/common/kernel_aarch64_dist",
+                    builder.work_dir / "bazel-bin/common/kernel_aarch64",
+                )],
+            )
 
     def test_boot_payload_mismatch_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

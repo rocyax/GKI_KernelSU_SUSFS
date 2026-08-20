@@ -938,8 +938,10 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
 
         if self.config.android_version in ["android12", "android13"]:
             image_source = self.work_dir / f"out/{self.config.android_version}-{self.config.kernel_version}/dist"
+            boot_source = image_source
         else:
             image_source = self.work_dir / "bazel-bin/common/kernel_aarch64"
+            boot_source = self.work_dir / "bazel-bin/common/kernel_aarch64_dist"
 
         self.verify_lz4_matches_image(image_source)
 
@@ -954,7 +956,7 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         if self.config.android_version == "android12":
             self._prepare_android12_boot_images(bootimgs_dir, artifacts)
         else:
-            self._stage_aosp_boot_images(image_source, artifacts)
+            self._stage_aosp_boot_images(boot_source, image_source, artifacts)
         return artifacts
 
     def _prepare_android12_boot_images(self, bootimgs_dir: Path, artifacts: list):
@@ -994,7 +996,8 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
 
         logger.info("AOSP 启动镜像 payload 校验通过: %s", boot_image.name)
 
-    def _stage_aosp_boot_images(self, image_source: Path, artifacts: list):
+    def _stage_aosp_boot_images(self, boot_source: Path, kernel_source: Path,
+                                artifacts: list):
         """Publish Kleaf/build dist boot images without rebuilding their AVB metadata."""
         mappings = [
             ("boot.img", "Image"),
@@ -1004,13 +1007,13 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
         staged_names = set()
 
         for boot_name, kernel_name in mappings:
-            boot_image = image_source / boot_name
-            kernel_image = image_source / kernel_name
+            boot_image = boot_source / boot_name
+            kernel_image = kernel_source / kernel_name
             if not boot_image.exists():
                 continue
             if not kernel_image.exists():
                 raise RuntimeError(
-                    f"存在 AOSP {boot_name} 但缺少对应的 {kernel_name}: {image_source}"
+                    f"存在 AOSP {boot_name} 但缺少对应的 {kernel_name}: {kernel_source}"
                 )
 
             self._verify_boot_image_kernel(boot_image, kernel_image)
@@ -1024,14 +1027,15 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
             artifacts.append(str(dest))
             staged_names.add(boot_name)
 
-        if (image_source / "Image.lz4").exists() and "boot-lz4.img" not in staged_names:
+        if (kernel_source / "Image.lz4").exists() and "boot-lz4.img" not in staged_names:
             raise RuntimeError(
-                "AOSP 构建未产生 boot-lz4.img；拒绝用 mkbootimg 手工重建，"
+                f"AOSP dist 输出 {boot_source} 未产生 boot-lz4.img；"
+                "拒绝用 mkbootimg 手工重建，"
                 "以免丢失 GKI 专用分区大小或 AVB security-patch 属性"
             )
         if not staged_names:
             raise RuntimeError(
-                f"AOSP 构建输出中没有可发布的 boot 镜像: {image_source}"
+                f"AOSP 构建输出中没有可发布的 boot 镜像: {boot_source}"
             )
 
         logger.info("仅发布 AOSP 构建系统原生 boot 镜像: %s", sorted(staged_names))
